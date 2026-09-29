@@ -18,7 +18,17 @@ extern "C" bool tud_disconnect(void);
 namespace freeink {
 namespace {
 
-USBMSC gMsc;
+// Set the identity before Arduino starts composite CDC/MSC USB at boot, so
+// the host never sees an empty SCSI inquiry.
+class SdUsbMsc : public USBMSC {
+ public:
+  SdUsbMsc() {
+    vendorID("FreeInk");
+    productID("SD Card");
+    productRevision("1.0");
+  }
+};
+SdUsbMsc gMsc;
 // The mutex covers admission checks, shared scratch space and every block call.
 // Teardown waits here until the last accepted operation has actually finished.
 std::mutex gIoMutex;
