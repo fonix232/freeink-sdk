@@ -208,9 +208,71 @@ constexpr GrayBank makeQualityBank() {
 
 constexpr GrayBank kQualityBank = makeQualityBank();
 
-// Register order for four-tone image tables: 0x22 and 0x23 exchanged relative to
-// table order. The tables run VCOM, black, light, dark, white, and the inverted
-// absolute planes send dark gray as (DTM1, DTM2) = (0, 1), which selects 0x22.
+// One-activation text bank: gray targets use the quality
+// pulses; solid targets keep only their destination-polarity pulses (white=1,
+// black=2). Opposing pulses become idle with identical timing. This removes
+// the solid-pixel inversion cycle, but is not a charge-balanced cleanup bank:
+// first/resync and scheduled cleanup pages must still use kQualityBank.
+constexpr GrayBank makeCombinedTextBank() {
+  GrayBank out = kQualityBank;
+  for (unsigned table = 1; table <= 4; table += 3) {
+    const unsigned targetRail = table == 1 ? 1 : 2;
+    for (unsigned group = 0; group < 7; ++group) {
+      for (unsigned phase = 1; phase <= 4; ++phase) {
+        auto& pulse = out.data[table][group * 7 + phase];
+        if ((pulse >> 6) != targetRail) pulse &= 0x3F;
+      }
+    }
+  }
+  return out;
+}
+// Pulse-reduction profiles remove matching frames of each polarity
+// from early or late eligible gray phases, keeping net drive balanced. Solid
+// targets lose only idle frames, so their saturation drive is unchanged.
+// A phase never disappears. If a configured bank cannot be trimmed equally,
+// keep the validated baseline for every table rather than desynchronize it.
+constexpr bool trimFrame(uint8_t (&table)[GRAY_LUT_LEN], unsigned rail, bool late) {
+  for (unsigned g = 0; g < 7; ++g) {
+    const unsigned group = late ? 6 - g : g;
+    for (unsigned p = 1; p <= 4; ++p) {
+      const unsigned phase = late ? 5 - p : p;
+      auto& pulse = table[group * 7 + phase];
+      if ((pulse >> 6) == rail && (pulse & 0x3F) > 1) {
+        --pulse;
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+constexpr GrayBank makeReducedPulseTextBank(unsigned pairs = 1, bool late = false, unsigned extraLatePairs = 0) {
+  GrayBank out = makeCombinedTextBank();
+  for (unsigned table = 0; table < 5; ++table) {
+    const bool gray = table == 2 || table == 3;
+    for (unsigned pair = 0; pair < pairs + extraLatePairs; ++pair) {
+      const bool trimLate = pair < pairs ? late : true;
+      if (!trimFrame(out.data[table], gray ? 1 : 0, trimLate) || !trimFrame(out.data[table], gray ? 2 : 0, trimLate)) {
+        return makeCombinedTextBank();
+      }
+    }
+  }
+  return out;
+}
+// Reader bank: three early and three late balanced pulse pairs.
+constexpr GrayBank kReaderTextBank = makeReducedPulseTextBank(3, false, 3);
+// Holding black/white at the VCOM waveform is safe only while its source
+// phases are neutral. Preserve every timing/repeat byte when reusing it.
+constexpr bool qualityVcomIsNeutral() {
+  for (unsigned group = 0; group < 7; ++group)
+    for (unsigned phase = 1; phase <= 4; ++phase)
+      if ((kQualityBank.data[0][group * 7 + phase] & 0xC0) != 0) return false;
+  return true;
+}
+static_assert(qualityVcomIsNeutral(), "Text hold waveform requires neutral VCOM phases");
+
+// Register order for the quality bank: 0x22 and 0x23 exchanged relative to
+// table order (inx-pro's empirically found assignment for this panel).
 constexpr uint8_t kQualityLutReg[5] = {0x20, 0x21, 0x23, 0x22, 0x24};
 
 }  // namespace
@@ -289,9 +351,23 @@ void Uc8279X4Driver::initController(EpdBus& bus) {
   _textVoltsSet = false;
 }
 
+void Uc8279X4Driver::setReaderRendering(bool enabled) {
+  // Only the stock packet carries the calibrated voltages for Pro 0x67.
+  enabled = enabled && BoardConfig::ACTIVE.displayControllerVariant != 0x67;
+  if (_readerRendering == enabled) return;
+  _readerRendering = enabled;
+  requestResync(1);
+}
+
+void Uc8279X4Driver::setReaderRefresh(bool reading) {
+  _readerRefresh = reading;
+  if (!reading || _textAaAttempted || preservesAbsoluteGrayscaleBaseline()) return;
+  _textAaAttempted = true;
+  _textAa.allocate(BoardConfig::ACTIVE.board == BoardConfig::Board::XteinkX4Pro || BoardConfig::isX4Classic(), _wb, _h);
+}
+
 void Uc8279X4Driver::begin(EpdBus& bus) {
-  _textAa.allocate(BoardConfig::ACTIVE.board == BoardConfig::Board::XteinkX4Pro || BoardConfig::isX4Classic(), _wb,
-                   _h);
+  _combinedTextPending = false;
   _directGrayOnPanel = false;
   _grayImagePass = false;
   _absoluteInput = false;
@@ -308,17 +384,25 @@ void Uc8279X4Driver::begin(EpdBus& bus) {
     _grayBase = static_cast<uint8_t*>(heap_caps_malloc(_bufferSize, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
     if (_grayBase == nullptr) _grayBase = static_cast<uint8_t*>(malloc(_bufferSize));
   }
+  if (!FREEINK_UC8279X4_COMBINED_TEXT) {
+    _textAaAttempted = true;
+    _textAa.allocate(BoardConfig::ACTIVE.board == BoardConfig::Board::XteinkX4Pro || BoardConfig::isX4Classic(), _wb, _h);
+  } else {
+    _textAa.invalidate();
+  }
   _grayBaseValid = false;
   _absoluteGrayPlanes = false;
 }
 
 void Uc8279X4Driver::display(EpdBus& bus, const uint8_t* fb, const uint8_t* prev, RefreshMode mode, bool turnOff) {
+  _combinedTextPending = false;
   // CrossPoint's AA path draws its B/W base with an ordinary Fast paint. Right
   // after an AA page, route that base through stock's non-flashing prev->current
   // transition instead of a plain DU — this keeps the gray edge charge in check
   // continuously (like the UC8179 sibling), so the periodic Half scrub works
   // without a full flash. Same guard as UC8179.
-  if (mode == RefreshMode::Fast && _redriveAfterGray && _grayRefreshedOnce && _oldPlaneValid && !_needFullClear) {
+  if (!(FREEINK_UC8279X4_COMBINED_TEXT && _readerRendering) && mode == RefreshMode::Fast && _redriveAfterGray &&
+      _grayRefreshedOnce && _oldPlaneValid && !_needFullClear) {
     transitionGrayscaleBase(bus, fb, turnOff);
     return;
   }
@@ -399,6 +483,22 @@ void Uc8279X4Driver::powerOnIfNeeded(EpdBus& bus, const char* tag) {
 
 bool Uc8279X4Driver::displayStart(EpdBus& bus, const uint8_t* fb, const uint8_t* prev, RefreshMode mode, bool turnOff) {
   _textAa.invalidate();
+  // Reader B/W pages use the text bank, and Half selects the quality cleanup
+  // bank as on grayscale pages; system paints retain the OTP path. Full
+  // refresh and invalid controller state take the OTP cleanup below.
+  if (FREEINK_UC8279X4_COMBINED_TEXT && _readerRendering && _grayBase && fb && mode != RefreshMode::Full &&
+      !_needFullClear && _oldPlaneValid) {
+    displayGrayscaleBase(bus, fb, mode, turnOff);
+    streamPlane(bus, CMD_DTM1, fb, true);
+    streamPlane(bus, CMD_DTM2, fb, true);
+    _combinedTextPlanes = 3;
+    displayGray(bus, fb, turnOff, nullptr, false);
+    _grayBaseValid = true;  // Legacy callers may follow this B/W paint with AA masks.
+    _redriveAfterGray = false;
+    _directGrayOnPanel = false;
+    return false;  // Refresh completed synchronously; no displayFinish work remains.
+  }
+  _combinedTextPending = false;
   const bool paintDestination = _directGrayOnPanel;
   _directGrayOnPanel = false;
   _grayImagePass = false;
@@ -423,10 +523,12 @@ bool Uc8279X4Driver::displayStart(EpdBus& bus, const uint8_t* fb, const uint8_t*
   //     WW/BB pixel idles with stale AA charge. A white-seed GC only redraws
   //     black-target pixels and leaves background ghost parked in WW — that was
   //     the residual ghosting seen after fix9's white-seed Half.
-  //   * Full = absolute-from-white seed (the known clean full flash).
+  //   * Full = absolute-from-white seed when the previous state is known.
+  // Unknown/resync state must scrub too: a white-to-white seed can leave the
+  // retained sleep cover untouched when the destination is a blank screen.
   // Half is CrossPoint's periodic ghost-cleanup (every getRefreshFrequency()
   // pages) AND the manual force-refresh; it MUST scrub, exactly like UC8179.
-  const bool scrub = (mode == RefreshMode::Half);
+  const bool scrub = mode == RefreshMode::Half || _needFullClear || !_oldPlaneValid;
   const bool fast = (mode == RefreshMode::Fast) && !_needFullClear && _oldPlaneValid;
 
   if (paintDestination) {
@@ -575,6 +677,7 @@ void Uc8279X4Driver::displayFinish(EpdBus& bus, const uint8_t* fb) {
 
 void Uc8279X4Driver::requestResync(uint8_t settlePasses) {
   _textAa.invalidate();
+  _combinedTextPending = false;
   _grayImagePass = false;
   _absoluteInput = false;
   _directGrayPass = false;
@@ -586,6 +689,7 @@ void Uc8279X4Driver::skipInitialResync() { _needFullClear = false; }
 
 void Uc8279X4Driver::deepSleep(EpdBus& bus) {
   _textAa.invalidate();
+  _combinedTextPending = false;
   _directGrayOnPanel = false;
   _grayImagePass = false;
   _absoluteInput = false;
@@ -606,20 +710,27 @@ void Uc8279X4Driver::deepSleep(EpdBus& bus) {
 // conflated them → white-text ghosting). plane0/LSB -> DTM1 (0x10),
 // plane1/MSB -> DTM2 (0x13).
 GrayscaleCapabilities Uc8279X4Driver::grayscaleCapabilities(GrayscaleMode mode) const {
-  if (mode == GrayscaleMode::Overlay && _readerRefresh && _textAa.ready())
+  if (mode == GrayscaleMode::Overlay && _readerRefresh && _textAa.ready() && !preservesAbsoluteGrayscaleBaseline())
     return {GrayscaleEncoding::OverlayMasks, GrayscaleBase::Combined, true, false, false};
   // Firmware 26110201 adds an explicit ZHX quality packet for Pro 0x67.
   if (BoardConfig::ACTIVE.displayControllerVariant == 0x67 && !selectImagePacket()) return {};
   if (mode == GrayscaleMode::Absolute || mode == GrayscaleMode::Direct)
     return {GrayscaleEncoding::AbsolutePlanes,
-            mode == GrayscaleMode::Direct ? GrayscaleBase::Combined : GrayscaleBase::Separate, false, false, false};
+            (mode == GrayscaleMode::Direct || (FREEINK_UC8279X4_COMBINED_TEXT && _readerRendering && _grayBase))
+                ? GrayscaleBase::Combined
+                : GrayscaleBase::Separate,
+            false, false, false};
   if (mode != GrayscaleMode::Overlay) return {};
-  return {GrayscaleEncoding::OverlayMasks, GrayscaleBase::Separate, false, false, false};
+  return {GrayscaleEncoding::OverlayMasks,
+          FREEINK_UC8279X4_COMBINED_TEXT && _readerRendering && _grayBase ? GrayscaleBase::Combined
+                                                                          : GrayscaleBase::Separate,
+          false, false, false};
 }
 
 void Uc8279X4Driver::beginGrayscale(EpdBus& bus, const uint8_t* fb, GrayscaleMode mode, RefreshMode fallback,
                                     bool turnOff) {
-  if (mode == GrayscaleMode::Overlay && _readerRefresh && _textAa.ready()) {
+  _combinedTextPending = false;
+  if (mode == GrayscaleMode::Overlay && _readerRefresh && _textAa.ready() && !preservesAbsoluteGrayscaleBaseline()) {
     if (fallback != RefreshMode::Fast || _needFullClear) display(bus, fb, nullptr, fallback, false);
     _absoluteInput = false;
     _textAa.begin(fb);
@@ -629,6 +740,11 @@ void Uc8279X4Driver::beginGrayscale(EpdBus& bus, const uint8_t* fb, GrayscaleMod
   _grayImagePass = false;
   _absoluteInput = false;
   _directGrayPass = false;
+  if (FREEINK_UC8279X4_COMBINED_TEXT && _readerRendering && _grayBase && mode != GrayscaleMode::Overlay) {
+    displayGrayscaleBase(bus, fb, fallback, turnOff);
+    _absoluteInput = true;
+    return;
+  }
   if (mode == GrayscaleMode::Direct) {
     _absoluteInput = true;
     _directGrayPass = true;
@@ -639,7 +755,11 @@ void Uc8279X4Driver::beginGrayscale(EpdBus& bus, const uint8_t* fb, GrayscaleMod
     _redriveAfterGray = false;
     return;
   }
-  displayGrayscaleBase(bus, fb, fallback, turnOff);
+  if (mode == GrayscaleMode::Overlay) {
+    displayGrayscaleBase(bus, fb, fallback, turnOff);
+  } else {
+    display(bus, fb, nullptr, fallback, turnOff);
+  }
   _absoluteInput = mode == GrayscaleMode::Absolute;
 }
 
@@ -649,10 +769,16 @@ void Uc8279X4Driver::copyGrayscaleLsb(EpdBus& bus, const uint8_t* lsb) {
   if (_absoluteInput) {
     bus.waitBusy(" absolute plane");
     streamPlane(bus, CMD_DTM1, lsb, true);
+    if (_combinedTextPending) {
+      memcpy(_grayBase, lsb, _bufferSize);
+      _grayBaseValid = false;
+      _combinedTextPlanes = 1;
+    }
     return;
   }
   _absoluteGrayPlanes = false;
   if (_grayBaseValid && _grayBase != nullptr) {
+    if (_combinedTextPending) _combinedTextPlanes = 1;
     // plane0 = base | maskLsb  (base bit = 1 for white, 0 for non-white).
     for (uint32_t i = 0; i < _bufferSize; i++) _grayBase[i] = static_cast<uint8_t>(_grayBase[i] | lsb[i]);
     streamPlane(bus, CMD_DTM1, _grayBase, /*invert=*/true);
@@ -675,9 +801,15 @@ void Uc8279X4Driver::copyGrayscaleLsb(EpdBus& bus, const uint8_t* lsb) {
 void Uc8279X4Driver::copyGrayscaleMsb(EpdBus& bus, const uint8_t* msb) {
   if (_textAa.active()) { _textAa.stage(1, msb, 0, _h); return; }
   if (!msb) return;
+  if (_combinedTextPending && _combinedTextPlanes != 1) return;
   if (_absoluteInput) {
     bus.waitBusy(" absolute plane");
     streamPlane(bus, CMD_DTM2, msb, true);
+    if (_combinedTextPending) {
+      for (uint32_t i = 0; i < _bufferSize; ++i) _grayBase[i] &= msb[i];
+      _grayBaseValid = true;
+      _combinedTextPlanes = 3;
+    }
     return;
   }
   // The MSB mask marks every grey pixel (dark=(1,1), light=(0,1)); its
@@ -695,6 +827,7 @@ void Uc8279X4Driver::copyGrayscaleMsb(EpdBus& bus, const uint8_t* msb) {
     for (uint32_t i = 0; i < _bufferSize; i++)
       _grayBase[i] = static_cast<uint8_t>(_grayBase[i] & (_grayBase[i] ^ msb[i]));
     _grayBaseValid = true;
+    if (_combinedTextPending) _combinedTextPlanes |= 2;
   } else {
     streamPlane(bus, CMD_DTM2, msb, /*invert=*/true);  // fallback
   }
@@ -786,9 +919,13 @@ void Uc8279X4Driver::displayGray(EpdBus& bus, const uint8_t* fb, bool turnOff, c
   }
 
   (void)lut;
+  if (_combinedTextPending && _combinedTextPlanes != 3) return;
+  const bool combined = _combinedTextPending;
+  const bool combinedText = _readerRendering && combined && !_combinedTextClean && !factoryMode;
+  turnOff = turnOff || (combined && _combinedTextTurnOff);
 
   const bool image = _directGrayPass || _absoluteInput || factoryMode || _grayImagePass;
-  const auto* imagePacket = image ? selectImagePacket() : nullptr;
+  const auto* imagePacket = image && !_readerRendering ? selectImagePacket() : nullptr;
   const uint8_t psr = _cfg.psr0;
 
   // Vendor AA sequence: PSR (REG=1) -> [planes already in RAM via
@@ -798,7 +935,14 @@ void Uc8279X4Driver::displayGray(EpdBus& bus, const uint8_t* fb, bool turnOff, c
   bus.data(psr);
   bus.data(_cfg.psr1);
   // Complete image planes need four tones; sparse overlay AA keeps the short stock bank.
-  if (imagePacket) {
+  if (combined || _readerRendering) {
+    const bool holdSolids = !combined && !image && _grayBaseValid;
+    const auto& bank = combinedText ? kReaderTextBank : kQualityBank;
+    for (int i = 0; i < 5; ++i) {
+      bus.cmd(kQualityLutReg[i]);
+      bus.data(bank.data[holdSolids && (i == 1 || i == 4) ? 0 : i], GRAY_LUT_LEN);
+    }
+  } else if (imagePacket) {
     // The voltage header is part of the waveform calibration, not an optional tail.
     bus.cmd(CMD_PLL);
     bus.data(imagePacket[0]);
@@ -882,10 +1026,26 @@ void Uc8279X4Driver::displayGray(EpdBus& bus, const uint8_t* fb, bool turnOff, c
   _grayImagePass = false;
   _absoluteInput = false;
   _directGrayPass = false;
+  _combinedTextPending = false;
 }
 
 void Uc8279X4Driver::displayGrayscaleBase(EpdBus& bus, const uint8_t* fb, RefreshMode fallback, bool turnOff) {
   if (!fb) return;
+  if (FREEINK_UC8279X4_COMBINED_TEXT && _readerRendering && _grayBase) {
+    // Reuse the existing base snapshot; do not activate the glass until both
+    // edge planes are present. Gray selectors are folded exactly as before.
+    _combinedTextClean = fallback != RefreshMode::Fast || _needFullClear || !_oldPlaneValid;
+    _combinedTextTurnOff = turnOff;
+    _combinedTextPending = true;
+    _combinedTextPlanes = 0;
+    _grayImagePass = false;
+    _absoluteInput = false;
+    _directGrayPass = false;
+    _absoluteGrayPlanes = false;
+    memcpy(_grayBase, fb, _bufferSize);
+    _grayBaseValid = true;
+    return;
+  }
   // Match the UC8179 sibling: an explicit Full/Half clean, or a
   // state that can't run the non-flashing transition (first AA page / no valid
   // previous / pending full clear), takes a real B/W activation via display().
@@ -986,6 +1146,8 @@ void Uc8279X4Driver::cleanupGrayscaleBuffers(EpdBus& bus, const uint8_t* bw) {
     return;
   }
 
+  const bool pending = _combinedTextPending;
+  _combinedTextPending = false;
   _grayImagePass = false;
   _absoluteInput = false;
   _directGrayPass = false;
@@ -994,6 +1156,14 @@ void Uc8279X4Driver::cleanupGrayscaleBuffers(EpdBus& bus, const uint8_t* bw) {
   if (!bw) {
     _needFullClear = true;
     _oldPlaneValid = false;
+    return;
+  }
+  if (pending) {
+    // AA was abandoned (e.g. allocation failure). Finish with a real B/W
+    // update instead of leaving the old page on the glass. RAM may hold masks.
+    _oldPlaneValid = false;
+    _needFullClear = true;
+    display(bus, bw, nullptr, RefreshMode::Half, _combinedTextTurnOff);
     return;
   }
   // Re-seed the OLD plane (0x10) with the clean B/W frame the reader restored —

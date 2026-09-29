@@ -585,6 +585,16 @@ static void testUc8279X4WaveformSelection() {
   for (uint8_t variant : {0x02, 0x03, 0x67, 0x68, 0x69}) {
     BoardConfig::ACTIVE.displayControllerVariant = variant;
     assert(driver.grayscaleCapabilities(GrayscaleMode::Direct).supported());
+    if (variant == 0x67) {
+      driver.setReaderRendering(true);
+      driver.setReaderRefresh(true);
+      assert(!driver.preservesAbsoluteGrayscaleBaseline());
+      assert(driver.grayscaleCapabilities(GrayscaleMode::Overlay).stripUploads);
+      render(GrayscaleMode::Absolute, 0, false);
+      assert(lastPlane(bus, 0x01) == Bytes({0x17, 0, 0x78, 0x78, 0x14}));
+      driver.setReaderRefresh(false);
+      driver.setReaderRendering(false);
+    }
     const auto quality = render(GrayscaleMode::Direct, 0, false);
     const auto* packet = kX4ProImage;
     constexpr unsigned packetRow[5] = {0, 1, 3, 2, 4};
@@ -628,7 +638,7 @@ static void testUc8279X4WaveformSelection() {
         assert(text[t] == expected);
       }
     }
-    assert(render(GrayscaleMode::Overlay, 0x07, false) == quality);
+    assert(render(GrayscaleMode::Overlay, 0xFF, false) == quality);
     assert(render(GrayscaleMode::Overlay, 0, true) == quality);
     // An image pass must not leave the next sparse page on the quality bank.
     assert(render(GrayscaleMode::Overlay, 0x01, false) != quality);
@@ -895,6 +905,87 @@ static void testDeferredGrayFacadeUsesCurrentDrawFrame() {
   display.releaseBuffers();
   free(driver._grayBase);
 }
+#if FREEINK_UC8279X4_COMBINED_TEXT
+static void testCombinedImageFacade() {
+  for (uint8_t variant : {0x02, 0x68, 0x69}) {
+    BoardConfig::ACTIVE.displayControllerVariant = variant;
+    Uc8279X4Driver driver;
+    FreeInkDisplay display(1, 2, 3, 4, 5, 6);
+    display._driver = &driver;
+    display.begin();
+    display.setReaderRendering(true);
+    display.setReaderRefresh(true);
+    assert(!driver._textAa.ready() && !driver._textAaAttempted);
+    const auto bw = frame(91), lsb = frame(13), msb = frame(29);
+    std::vector<Bytes> g;
+    // Wake recovery must actively drive a retained cover to white, even when
+    // the requested destination contains no black pixels.
+    display.clearScreen(0xFF);
+    display._bus.clear();
+    display.displayBuffer(FreeInkDisplay::FULL_REFRESH, true);
+    unsigned clears = 0;
+    bool drivenWhite = false;
+    for (const auto& w : display._bus.writes) {
+      if (w.command == 0x10 && !clears) {
+        assert(w.bytes.size() == 60000);
+        assert(std::all_of(w.bytes.begin() + 12000, w.bytes.end(), [](uint8_t b) { return b == 0; }));
+        drivenWhite = true;
+      }
+      if (w.command == 0x12) ++clears;
+    }
+    assert(drivenWhite && clears == 1 && !driver._isScreenOn);
+    assert(!driver._needFullClear && driver._oldPlaneValid);
+    for (int page = 0; page < 5; ++page) {
+      const auto mode = page == 0   ? GrayscaleMode::Overlay
+                        : page == 4 ? GrayscaleMode::Direct
+                                    : GrayscaleMode::Absolute;
+      // Establish the exact selected text bank, then demand it for image pages.
+      memcpy(display.getFrameBuffer(), bw.data(), bw.size());
+      display._bus.clear();
+      assert(display.displayGrayscaleBase(mode, FreeInkDisplay::FAST_REFRESH));
+      display.copyGrayscaleBuffers(lsb.data(), msb.data());
+      for (const auto& w : display._bus.writes) assert(w.command != 0x12);
+      display.displayGrayBuffer();
+      unsigned refreshes = 0;
+      std::vector<Bytes> banks;
+      for (const auto& w : display._bus.writes) {
+        if (w.command == 0x12) ++refreshes;
+        if (w.command >= 0x20 && w.command <= 0x24 && w.bytes.size() == 49) banks.push_back(w.bytes);
+      }
+      assert(refreshes == 1 && banks.size() == 5);
+      if (page == 0)
+        g = banks;
+      else
+        assert(banks == g);
+      assert(!driver._needFullClear && driver._oldPlaneValid);
+      assert(display._grayscaleMode == GrayscaleMode::Overlay);
+      display.cleanupGrayscaleBuffers(bw.data());
+      assert(!driver._needFullClear);
+    }
+    // Missing image plane must not activate; cancellation still requests cleanup.
+    assert(display.displayGrayscaleBase(GrayscaleMode::Absolute, FreeInkDisplay::FAST_REFRESH));
+    display.copyGrayscaleLsbBuffers(lsb.data());
+    display._bus.clear();
+    display.displayGrayBuffer();
+    for (const auto& w : display._bus.writes) assert(w.command != 0x12);
+    assert(driver._needFullClear);
+    // Finish an outstanding system paint before switching back to reader G.
+    display.setReaderRendering(false);
+    display.displayBufferAsync(FreeInkDisplay::FAST_REFRESH);
+    assert(display._refreshPending);
+    display.setReaderRendering(true);
+    assert(!display._refreshPending && driver._needFullClear);
+    display.setReaderRendering(false);
+    display.setReaderRefresh(true);
+    assert(driver._textAa.ready());
+    display.releaseBuffers();
+    free(driver._grayBase);
+    driver._grayBase = nullptr;
+  }
+  std::puts(
+      "Combined facade: identical G for text/images, one activation, preserved baseline and canceled uploads passed");
+}
+#endif
 
 static void testGrayscaleWindowBounds() {
   Uc8179Driver driver;
@@ -1154,6 +1245,11 @@ int main(int argc, char** argv) {
     std::puts("OnePage Osptek init, partial refresh, power state and grayscale cleanup passed");
     return 0;
   }
+#if FREEINK_UC8279X4_COMBINED_TEXT
+  testCombinedImageFacade();
+  testUc8279X4WaveformSelection();
+  return 0;
+#endif
   if (argc > 1 && std::strcmp(argv[1], "metalio") == 0) {
     testMetalio();
     std::puts("Metalio refresh, temperature, grayscale fallback and async power-down passed");

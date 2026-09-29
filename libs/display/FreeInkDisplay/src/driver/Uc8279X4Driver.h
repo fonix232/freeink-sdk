@@ -25,6 +25,10 @@
 
 #include "PanelDriver.h"
 
+#ifndef FREEINK_UC8279X4_COMBINED_TEXT
+#define FREEINK_UC8279X4_COMBINED_TEXT 0
+#endif
+
 namespace freeink {
 
 struct Uc8279X4Config {
@@ -72,7 +76,8 @@ class Uc8279X4Driver : public PanelDriver {
   BusyPolarity busyPolarity() const override { return BusyPolarity::UcIdleHigh; }
   PanelGeometry geometry() const override;
 
-  void setReaderRefresh(bool reading) override { _readerRefresh = reading; }
+  void setReaderRefresh(bool reading) override;
+  void setReaderRendering(bool enabled) override;
   void begin(EpdBus& bus) override;
   void deepSleep(EpdBus& bus) override;
 
@@ -86,7 +91,11 @@ class Uc8279X4Driver : public PanelDriver {
   // pending full clear, or a non-byte-aligned x/w).
   void displayWindow(EpdBus& bus, const uint8_t* fb, const uint8_t* prev, uint16_t x, uint16_t y, uint16_t w,
                      uint16_t h, bool turnOff) override;
-  bool supportsAsyncDisplay() const override { return true; }
+  bool supportsAsyncDisplay() const override { return !(FREEINK_UC8279X4_COMBINED_TEXT && _readerRendering); }
+
+  bool preservesAbsoluteGrayscaleBaseline() const override {
+    return FREEINK_UC8279X4_COMBINED_TEXT && _readerRendering && _grayBase;
+  }
 
   void requestResync(uint8_t settlePasses) override;
   void skipInitialResync() override;
@@ -104,9 +113,6 @@ class Uc8279X4Driver : public PanelDriver {
   // the absolute fold + post-DRF base restore (base = plane0 & plane1) fixes
   // both. Single-byte CDI (constant 0x97), PSR rewritten before DRF, panel LEFT
   // POWERED (vendor).
-  // Defined in the .cpp: reports unsupported for LUT_VER 0x67, a variant
-  // stock's panel LUT registry (X4 Pro 260917 build) recognizes but ships no
-  // external-LUT tables for — that panel runs OTP waveforms only.
   GrayscaleCapabilities grayscaleCapabilities(GrayscaleMode mode = GrayscaleMode::Overlay) const override;
   void beginGrayscale(EpdBus& bus, const uint8_t* fb, GrayscaleMode mode, RefreshMode fallback, bool turnOff) override;
   void copyGrayscaleLsb(EpdBus& bus, const uint8_t* lsb) override;
@@ -117,19 +123,18 @@ class Uc8279X4Driver : public PanelDriver {
   void cleanupGrayscaleBuffers(EpdBus& bus, const uint8_t* bw) override;
   bool canUpdateGrayscaleWindow() const override { return _textAa.canUpdateWindow(); }
   bool displayGrayscaleWindow(EpdBus& bus, const uint8_t* fb, uint16_t x, uint16_t y, uint16_t w, uint16_t h) override;
-  // Base frame for a grayscale overlay. The periodic clean the reader asks for
-  // via a Half fallback must be a TRUE Full GC on this path — the Half is a B/W
-  // invert-seed scrub that cannot clear the panel's gray edge charge and leaves
-  // ghosting on an AA page. Promote Half->Full here; Fast stays Fast (the
-  // absolute AA path self-cleans per page). The pure-B/W menu keeps its Half
-  // scrub because it arrives through display()/displayStart, not this entry.
+  // Combined refreshes retain the stronger bank for initial/scheduled cleanup.
+  // Reader grayscale and B/W pages share the selected waveform. An explicit
+  // full B/W refresh still uses the controller's OTP cleanup.
   void displayGrayscaleBase(EpdBus& bus, const uint8_t* fb, RefreshMode fallback, bool turnOff) override;
 
  private:
   X4ProTextAa _textAa;
+  bool _textAaAttempted = false;
   bool _readerRefresh = false;
   // The one-pass text voltage block (ids 0x02/0x03) is in the controller.
   bool _textVoltsSet = false;
+  bool _readerRendering = false;
   void initController(EpdBus& bus);
   void startBwRefresh(EpdBus& bus, bool fast);
   // Stream a framebuffer into a RAM plane: 0xFF padding for gates before the
@@ -166,6 +171,10 @@ class Uc8279X4Driver : public PanelDriver {
   // absolute plane0, copyGrayscaleMsb derives plane1 and recovers the base for
   // the post-DRF restore. SPIRAM-backed, framebuffer-sized, allocated in begin().
   uint8_t* _grayBase = nullptr;
+  bool _combinedTextPending = false;
+  bool _combinedTextClean = false;
+  bool _combinedTextTurnOff = false;
+  uint8_t _combinedTextPlanes = 0;
   bool _grayImagePass = false;
   bool _grayBaseValid = false;
   bool _absoluteGrayPlanes = false;
