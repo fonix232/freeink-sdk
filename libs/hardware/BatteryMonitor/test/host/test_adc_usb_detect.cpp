@@ -1,12 +1,7 @@
 // Boards with a usbDetect pin but no charger IC can still report external power:
-// the pin is the input rail's presence signal. The PaperS3 needs exactly this —
-// with a full battery the charger stops (isCharging() goes false) while the cable
-// stays plugged in, so isCharging() alone cannot answer "am I on USB?".
-//
-// The polarity matters: the PaperS3's GPIO5 is actively driven LOW while a cable
-// is attached (measured on hardware), which is why BoardProfile carries
-// usbDetectActiveHigh and the pin is read with the pull that puts a disconnected
-// line in the absent state.
+// the pin is the input rail's presence signal, read with the pull that puts a
+// disconnected line in the absent state. The PaperS3's USB_DET is an analog
+// divider instead, so it must not be configured or read as a digital pin here.
 
 #include <Arduino.h>  // the host stub (hostDigitalPin)
 #include <cstddef>
@@ -35,23 +30,23 @@ void check(bool ok, const char* what) {
 }  // namespace
 
 int main() {
-  // PaperS3: usbDetect GPIO5, active-low, no gauge, no charger.
+  // PaperS3: USB_DET is analog (board support), so no digital detect pin.
   BoardConfig::ACTIVE = BoardConfig::M5PAPER_S3;
   BatteryMonitor monitor;
+  bool known = true;
+  hostPinModeCalls = 0;
+  hostDigitalReadCalls = 0;
+  check(BoardConfig::M5PAPER_S3.usbDetect == BoardConfig::PIN_UNASSIGNED, "PaperS3: no digital USB-detect pin");
+  check(!monitor.isExternalPowerPresent(&known) && !known, "PaperS3: no external-power observation");
+  check(hostPinModeCalls == 0 && hostDigitalReadCalls == 0, "PaperS3: USB check leaves the divider unloaded");
 
-  bool known = false;
-  hostDigitalPin = LOW;  // driven low with a cable attached
-  check(monitor.isExternalPowerPresent(&known), "active-low board: cable in -> present");
-  check(known, "active-low board: cable in -> known");
-
-  hostDigitalPin = HIGH;  // pulled up when nothing is connected
-  known = true;
-  check(!monitor.isExternalPowerPresent(&known), "active-low board: no cable -> absent");
-  check(known, "active-low board: no cable -> known");
-
-  // The default polarity (documented "HIGH = USB present") still reads the other
-  // way round, so boards that rely on it are unaffected.
-  BoardConfig::ACTIVE = BoardConfig::M5PAPER_S3;
+  // A board with a digital detect pin, in both polarities.
+  BoardConfig::ACTIVE.usbDetect = 5;
+  BoardConfig::ACTIVE.usbDetectActiveHigh = false;
+  hostDigitalPin = LOW;
+  check(monitor.isExternalPowerPresent(&known) && known, "active-low board: LOW -> present");
+  hostDigitalPin = HIGH;
+  check(!monitor.isExternalPowerPresent(&known), "active-low board: HIGH -> absent");
   BoardConfig::ACTIVE.usbDetectActiveHigh = true;
   hostDigitalPin = HIGH;
   check(monitor.isExternalPowerPresent(&known), "active-high board: HIGH -> present");

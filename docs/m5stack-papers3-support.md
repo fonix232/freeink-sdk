@@ -63,11 +63,13 @@ touch paging). Firmware without touch page-turn support is unusable here.
   power-off path). Idle level is LOW.
 - **Wake-from-off via RTC**: the BM8563's INT line feeds the PMS150G, not an
   ESP32 GPIO — set an RTC alarm before powering off.
-- **USB detect** — GPIO5, **active-LOW**: the pin is driven low while a cable is
-  attached (measured on hardware: floating, pull-up and pull-down all read 0 with
-  USB connected and the battery full). `BoardProfile.usbDetectActiveHigh = false`
-  carries that, and `BatteryMonitor::isExternalPowerPresent()` answers from it —
-  which also covers "cable in, battery full", where `isCharging()` is false.
+- **USB detect** — GPIO5 `USB_DET` sits behind a 5.1K/5.1K divider that is not
+  fed by the full USB 5 V, so it reads only about 0.2 V with a cable attached
+  and 0 V without, far below a digital HIGH. `BoardProfile.usbDetect` is
+  therefore unassigned and `BoardPaperS3::usbMillivolts()` reads the pin as
+  analog: 0.2 V is the trigger, so 200 mV or more means USB present and
+  anything below means not connected. A pull resistor on this pin would skew
+  the reading.
 
 ## Peripherals
 

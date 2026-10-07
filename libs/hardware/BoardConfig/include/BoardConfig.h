@@ -926,10 +926,8 @@ struct BoardProfile {
   // WiFi transmit-power ceiling in 0.25 dBm units (esp_wifi_set_max_tx_power),
   // applied whenever WiFi starts. 0 = the radio's default.
   uint8_t wifiMaxTxPower = 0;
-  // Polarity of `usbDetect`. Default matches the documented "HIGH = USB present".
-  // False = the pin is driven LOW while a cable is attached (M5Stack PaperS3:
-  // measured floating/pull-up/pull-down all read 0 with USB connected), so
-  // consumers must read it with a pull-up and invert.
+  // Polarity of `usbDetect`. Default matches the documented "HIGH = USB present";
+  // false means the pin reads LOW while a cable is attached.
   bool usbDetectActiveHigh = true;
   // Pixels the firmware lowers its bottom status line (toward the screen edge)
   // from the theme's position.
@@ -1529,7 +1527,7 @@ constexpr BoardProfile M5PAPER_S3 = {
     3,     // batteryAdc GPIO3 (ADC1_CH2)
     4,     // batteryChargeStatus GPIO4, LOW = charging (LGS4056H STAT)
     2.0f,  // divider 2:1 (M5Unified's _adc_ratio; pending hardware validation)
-    5,     // USB_DET is analog: >200 mV means USB present
+    PIN_UNASSIGNED,  // usbDetect: GPIO5 USB_DET is a 5.1K/5.1K VBUS divider (analog), see BoardPaperS3
     // GT911 on the internal I2C bus SDA41/SCL42 (shared with the BM8563 RTC +
     // BMI270 IMU), INT=GPIO48, no reset wired (self-loads its config), 0x5D alt
     // 0x14. Portrait digitizer (540x960) on the landscape panel -> swapXY, rawMax
@@ -1563,8 +1561,7 @@ constexpr BoardProfile M5PAPER_S3 = {
     0,      // tabBarOffsetY
     100,    // tabBarHeightPct
     100,    // tabBarWidthPct
-    0,      // wifiMaxTxPower: radio default
-    false};  // usbDetectActiveHigh: GPIO5 is driven LOW while a cable is attached
+    0};     // wifiMaxTxPower: radio default
 
 // --- EEGO Reader A4 — ESP32-S3 N16R8, UC8279C (768x552) + GSLX680 touch -------
 // CrossPoint fork device; pins/resolution/calibration from stock-firmware RE,
