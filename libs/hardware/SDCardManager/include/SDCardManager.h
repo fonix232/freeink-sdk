@@ -55,6 +55,15 @@ class SDCardManager {
   uint64_t sdUsedBytes();
   // Checked form: false if unmounted or the FAT scan failed; usedBytes is then 0.
   bool sdUsedBytes(uint64_t& usedBytes);
+  // Counts free space in steps of at most `maxSectors` FAT or bitmap sectors,
+  // so the caller can release its storage lock between steps (a whole count
+  // reads the entire FAT: seconds on a large card). Returns 1 while more
+  // remain, 0 once the count is known, -1 on error, when not mounted, or when
+  // SdFat lacks the resumable count (SDFAT_HAS_FREE_CLUSTER_SCAN).
+  int8_t scanFreeSpaceStep(uint32_t maxSectors);
+  // Used bytes from the count scanFreeSpaceStep() built, which the filesystem
+  // keeps current from then on. False until then; never reads the card.
+  bool knownUsedBytes(uint64_t& used);
   std::vector<String> listFiles(const char* path = "/", int maxFiles = 200);
   // Read the entire file at `path` into a String. If the main path is missing,
   // convenience reads fall back to the reserved `.bak` sibling without changing

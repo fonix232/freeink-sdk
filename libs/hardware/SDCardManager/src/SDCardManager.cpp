@@ -5,6 +5,7 @@
 #include <driver/gpio.h>
 #include <esp_task_wdt.h>
 
+#include <algorithm>
 #include <cstring>
 #include <new>
 
@@ -329,8 +330,7 @@ FsBlockDeviceInterface* SDCardManager::rawBlockDevice() { return initialized ? s
 FsBlockDeviceInterface* SDCardManager::detachFilesystemForRawAccess() {
   if (!initialized) return nullptr;
   auto* const card = sd.card();
-  if (!card) return nullptr;
-  if (!syncFilesystem()) return nullptr;
+  if (!card || !syncFilesystem() || !card->syncDevice()) return nullptr;
   // FsVolume::end() ONLY — deliberately not sd.end(), which would also call
   // SdCard::end() and tear down the card session the USB host is about to read
   // through. The card stays initialized and selected; remounting later goes
@@ -703,6 +703,30 @@ bool SDCardManager::sdUsedBytes(uint64_t& usedBytes) {
   }
   usedBytes = cachedUsedBytes;
   return cachedUsedBytesAvailable;
+}
+
+int8_t SDCardManager::scanFreeSpaceStep(const uint32_t maxSectors) {
+  if (!initialized) return -1;
+#ifdef SDFAT_HAS_FREE_CLUSTER_SCAN
+  return vol().freeClusterScanStep(maxSectors);
+#else
+  (void)maxSectors;
+  return -1;
+#endif
+}
+
+bool SDCardManager::knownUsedBytes(uint64_t& used) {
+#ifdef SDFAT_HAS_FREE_CLUSTER_SCAN
+  if (!initialized) return false;
+  const int32_t freeClusters = vol().knownFreeClusterCount();
+  if (freeClusters < 0) return false;
+  const uint64_t clusters = vol().clusterCount();
+  used = (clusters - std::min<uint64_t>(freeClusters, clusters)) * vol().bytesPerCluster();
+  return true;
+#else
+  (void)used;
+  return false;
+#endif
 }
 
 bool SDCardManager::removeDir(const char* path) {
